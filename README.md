@@ -119,6 +119,18 @@ The aggregate then uses the SmartShunt reading directly as the bank current, ins
 
 Leave `SMARTSHUNT_AS_BATTERY_CURRENT = False` (the default) if your SmartShunt only monitors a subset of the bank current — for example a load branch — and let the driver continue to sum Victron sources via `CURRENT_FROM_VICTRON`.
 
+### Monitor-only (no charge control limits)
+
+With `PUBLISH_CHARGE_CONTROL_LIMITS = False` the aggregated battery only monitors the bank. It does not read the charge control limits (`/Info/MaxChargeVoltage`, `/Info/MaxChargeCurrent`, `/Info/MaxDischargeCurrent`) of the Serial Battery instances and does not publish any limit itself, so Venus OS does not control chargers and inverters from it, with or without DVCC. Use it with `PUBLISH_CHARGE_CONTROL_LIMITS = False` in dbus-serialbattery. The default `True` keeps the behaviour unchanged.
+
+- Capacity, weighted SoC, voltages, temperatures, cell voltages, alarms and battery state are still published.
+- It cannot be combined with `OWN_CHARGE_PARAMETERS = True`.
+- Select the aggregated battery as battery monitor in the GX settings: without the limits, Venus OS no longer prefers it automatically.
+- If a battery does not deliver complete data, all aggregated bank values are published as invalid and `/Alarms/BmsCable` is set to alarm at once, instead of keeping the last values during the read trials. After `READ_TRIALS` the driver still restarts, as before.
+- With `CURRENT_FROM_VICTRON = True` and `SMARTSHUNT_AS_BATTERY_CURRENT = True` the battery-mode SmartShunt is the only source of the bank current, and the power is calculated from it and the aggregated voltage. The SmartShunt is required at start. If it does not deliver a current, `/Dc/0/Current` and `/Dc/0/Power` are published as invalid; the BMS current is not used instead, and `IGNORE_SMARTSHUNT_ABSENCE` has no effect.
+
+Monitor-only is not a battery protection: use it only if the system has its own adequate protection and does not rely on Venus OS to limit charging or discharging.
+
 If you wish to combine the charger control parameters (`CVL - Charge Voltage Limit`, `CCL - Charge Current Limit`, `DCL - Discharge Current Limit`) provided by all instances of dbus-serialbattery, please set `OWN_CHARGE_PARAMETERS = False`.
 
 If `OWN_CHARGE_PARAMETERS = True`, the charging and discharging is controlled by the AggregateBatteries.

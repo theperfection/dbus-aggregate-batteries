@@ -208,6 +208,25 @@ def get_list_from_config(group: str, option: str, mapper: Callable[[Any], Any] =
         return []
 
 
+def get_publish_charge_control_limits_from_config(group: str, option: str) -> bool:
+    """
+    Get PUBLISH_CHARGE_CONTROL_LIMITS from the config file.
+
+    Only an explicit "False" disables publishing the charge control limits (monitor-only). A missing,
+    empty or invalid value keeps the default True, so the limits can never be disabled by accident.
+
+    :param group: Group in the config file
+    :param option: Option in the config file
+    :return: Boolean value
+    """
+    raw = config[group].get(option, "True").strip()
+    if raw.lower() == "false":
+        return False
+    if raw.lower() not in ("true", ""):
+        logging.warning(f"Invalid {option} value {raw!r}. Expected True or False. Keeping True (charge control limits are published).")
+    return True
+
+
 def check_config_issue(condition: bool, message: str):
     """
     Check a condition and append a message to the errors_in_config list if the condition is True.
@@ -267,6 +286,11 @@ CHARGE_SAVE_PRECISION: float = get_float_from_config("DEFAULT", "CHARGE_SAVE_PRE
 
 # ----- Charge/Discharge parameters -----
 OWN_CHARGE_PARAMETERS: bool = get_bool_from_config("DEFAULT", "OWN_CHARGE_PARAMETERS")
+PUBLISH_CHARGE_CONTROL_LIMITS: bool = get_publish_charge_control_limits_from_config("DEFAULT", "PUBLISH_CHARGE_CONTROL_LIMITS")
+check_config_issue(
+    not PUBLISH_CHARGE_CONTROL_LIMITS and OWN_CHARGE_PARAMETERS,
+    "PUBLISH_CHARGE_CONTROL_LIMITS = False (monitor-only) cannot be combined with OWN_CHARGE_PARAMETERS = True.",
+)
 BALANCING_VOLTAGE: float = get_float_from_config("DEFAULT", "BALANCING_VOLTAGE")
 BALANCING_REPETITION: int = get_int_from_config("DEFAULT", "BALANCING_REPETITION")
 CHARGE_VOLTAGE_LIST: List[float] = get_list_from_config("DEFAULT", "CHARGE_VOLTAGE_LIST", float)

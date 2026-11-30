@@ -43,6 +43,54 @@ from vedbus import VeDbusService, VeDbusItemImport  # noqa: E402
 
 VERSION = "4.3.20260923-beta"
 
+# Standard battery paths that Venus OS (SystemCalc, with and without DVCC) reads to control chargers and
+# inverters. Not created at all with PUBLISH_CHARGE_CONTROL_LIMITS = False (monitor-only), because SystemCalc
+# also treats a path that exists with an invalid value as seen.
+CHARGE_CONTROL_LIMIT_PATHS = ("/Info/MaxChargeCurrent", "/Info/MaxDischargeCurrent", "/Info/MaxChargeVoltage")
+
+# Aggregated bank values published as invalid in monitor-only mode when the data of the bank is incomplete
+MONITOR_ONLY_BANK_VALUE_PATHS = (
+    "/Dc/0/Voltage",
+    "/Dc/0/Current",
+    "/Dc/0/Power",
+    "/Soc",
+    "/Capacity",
+    "/InstalledCapacity",
+    "/ConsumedAmphours",
+    "/TimeToGo",
+    "/Dc/0/Temperature",
+    "/System/MinTemperatureCellId",
+    "/System/MinCellTemperature",
+    "/System/MaxTemperatureCellId",
+    "/System/MaxCellTemperature",
+    "/System/MinCellVoltage",
+    "/System/MinVoltageCellId",
+    "/System/MaxCellVoltage",
+    "/System/MaxVoltageCellId",
+    "/System/NrOfModulesOnline",
+    "/System/NrOfModulesOffline",
+    "/System/NrOfModulesBlockingCharge",
+    "/System/NrOfModulesBlockingDischarge",
+    "/Voltages/Sum",
+    "/Voltages/Diff",
+    "/Alarms/LowVoltage",
+    "/Alarms/HighVoltage",
+    "/Alarms/LowCellVoltage",
+    "/Alarms/HighCellVoltage",
+    "/Alarms/LowSoc",
+    "/Alarms/HighChargeCurrent",
+    "/Alarms/HighDischargeCurrent",
+    "/Alarms/CellImbalance",
+    "/Alarms/InternalFailure",
+    "/Alarms/HighChargeTemperature",
+    "/Alarms/LowChargeTemperature",
+    "/Alarms/HighTemperature",
+    "/Alarms/LowTemperature",
+    "/Io/AllowToCharge",
+    "/Io/AllowToDischarge",
+    "/Io/AllowToBalance",
+)
+
 _STATE_FILE_CHARGE = "/data/apps/dbus-aggregate-batteries/storedvalue_charge"
 _STATE_FILE_BALANCING = "/data/apps/dbus-aggregate-batteries/storedvalue_last_balancing"
 
@@ -115,6 +163,12 @@ class DbusAggBatService(object):
         self._dynamicCVL = False
         # last timestamp then the log was printed
         self._logLastPrintTimeStamp = 0
+        # monitor-only (PUBLISH_CHARGE_CONTROL_LIMITS = False): False while the bank values are published as invalid
+        self._bank_data_valid = True
+        # monitor-only: False while the authoritative SmartShunt current is missing
+        self._bank_current_valid = True
+        # D-Bus paths of the per-battery cell voltages (SEND_CELL_VOLTAGES = 1)
+        self._cell_voltage_paths = []
 
         self.SETTINGS_PATH_SHORT = "Devices/aggregatebatteries/CustomName"  # without /Settings/ prefix for AddSetting
         self.SETTINGS_PATH = "/Settings/" + self.SETTINGS_PATH_SHORT  # with /Settings/ prefix for VeDbusItemImport
@@ -271,24 +325,30 @@ class DbusAggBatService(object):
         self._dbusservice.add_path("/Alarms/BmsCable", None, writeable=True)
 
         # Create control paths
-        self._dbusservice.add_path(
-            "/Info/MaxChargeCurrent",
-            None,
-            writeable=True,
-            gettextcallback=lambda a, x: "{:.1f}A".format(x),
-        )
-        self._dbusservice.add_path(
-            "/Info/MaxDischargeCurrent",
-            None,
-            writeable=True,
-            gettextcallback=lambda a, x: "{:.1f}A".format(x),
-        )
-        self._dbusservice.add_path(
-            "/Info/MaxChargeVoltage",
-            None,
-            writeable=True,
-            gettextcallback=lambda a, x: "{:.2f}V".format(x),
-        )
+        if settings.PUBLISH_CHARGE_CONTROL_LIMITS:
+            self._dbusservice.add_path(
+                "/Info/MaxChargeCurrent",
+                None,
+                writeable=True,
+                gettextcallback=lambda a, x: "{:.1f}A".format(x),
+            )
+            self._dbusservice.add_path(
+                "/Info/MaxDischargeCurrent",
+                None,
+                writeable=True,
+                gettextcallback=lambda a, x: "{:.1f}A".format(x),
+            )
+            self._dbusservice.add_path(
+                "/Info/MaxChargeVoltage",
+                None,
+                writeable=True,
+                gettextcallback=lambda a, x: "{:.2f}V".format(x),
+            )
+        else:
+            logging.warning(
+                "PUBLISH_CHARGE_CONTROL_LIMITS is False (monitor-only): the charge control limits of the batteries are not read "
+                + "and no limits are published. Venus OS will not use this battery to control charging or discharging."
+            )
         self._dbusservice.add_path("/Io/AllowToCharge", None, writeable=True)
         self._dbusservice.add_path("/Io/AllowToDischarge", None, writeable=True)
         self._dbusservice.add_path("/Io/AllowToBalance", None, writeable=True)
@@ -487,16 +547,17 @@ class DbusAggBatService(object):
                         # Create voltage paths with battery names
                         if settings.SEND_CELL_VOLTAGES == 1:
                             for cellId in range(1, (settings.NR_OF_CELLS_PER_BATTERY) + 1):
+                                cell_voltage_path = "/Voltages/%s_Cell%d" % (
+                                    re.sub("[^A-Za-z0-9_]+", "", BatteryName),
+                                    cellId,
+                                )
                                 self._dbusservice.add_path(
-                                    "/Voltages/%s_Cell%d"
-                                    % (
-                                        re.sub("[^A-Za-z0-9_]+", "", BatteryName),
-                                        cellId,
-                                    ),
+                                    cell_voltage_path,
                                     None,
                                     writeable=True,
                                     gettextcallback=lambda a, x: "{:.3f}V".format(x),
                                 )
+                                self._cell_voltage_paths.append(cell_voltage_path)
 
                         # Check if Nr. of cells is equal
                         nr_of_cells = self._dbusMon.dbusmon.get_value(service, "/System/NrOfCellsPerBattery")
@@ -612,8 +673,16 @@ class DbusAggBatService(object):
         else:
             logging.info("> %d batteries found." % (batteriesCount))
 
+        # monitor-only with an authoritative SmartShunt: do not start without it, else the bank current would be
+        # calculated from the remaining Victron devices only (0 A without a Multi or MPPT) and published as valid
+        if self._monitor_only_shunt_current() and self._num_battery_shunts == 0:
+            logging.warning("Monitor-only with SMARTSHUNT_AS_BATTERY_CURRENT = True: no battery-mode SmartShunt found yet")
+            shunt_requirement_met = False
+        else:
+            shunt_requirement_met = True
+
         # make sure the correct number of batteries and SmartShunts has been found
-        if (batteriesCount == settings.NR_OF_BATTERIES) and (len(self._smartShunt_list) >= NR_OF_SMARTSHUNTS):
+        if (batteriesCount == settings.NR_OF_BATTERIES) and (len(self._smartShunt_list) >= NR_OF_SMARTSHUNTS) and shunt_requirement_met:
             if self._ownCharge < 0:
                 self._ownCharge = Soc / 100.0
                 Soc /= InstalledCapacity
@@ -797,6 +866,27 @@ class DbusAggBatService(object):
             line = exception_traceback.tb_lineno
             logging.warning(f"Exception occurred: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
             return False
+
+    def _monitor_only_shunt_current(self) -> bool:
+        """
+        True if monitor-only mode uses a battery-mode SmartShunt as the authoritative bank current.
+        """
+        return not settings.PUBLISH_CHARGE_CONTROL_LIMITS and settings.CURRENT_FROM_VICTRON and settings.SMARTSHUNT_AS_BATTERY_CURRENT
+
+    def _invalidate_bank_values(self, reason: str) -> None:
+        """
+        Monitor-only: publish all aggregated bank values as invalid and raise the BMS cable alarm, so incomplete
+        data is never shown as valid for the whole bank. Published again as soon as all batteries deliver data.
+
+        :param reason: Why the bank data is incomplete, for the log
+        """
+        if self._bank_data_valid:
+            logging.error("Monitor-only: incomplete battery data (%s). Publishing the aggregated bank values as invalid." % reason)
+        self._bank_data_valid = False
+        with self._dbusservice as bus:
+            for path in MONITOR_ONLY_BANK_VALUE_PATHS + tuple(self._cell_voltage_paths):
+                bus[path] = None
+            bus["/Alarms/BmsCable"] = 2
 
     # #################################################################################
     # #################################################################################
@@ -1038,8 +1128,8 @@ class DbusAggBatService(object):
                             cellOvervoltage += cellVoltage - settings.MAX_CELL_VOLTAGE
                     chargeVoltageReduced_list.append(VoltagesSum_dict[i] - cellOvervoltage)
 
-                # Aggregate charge/discharge parameters
-                else:
+                # Aggregate charge/discharge parameters (not read in monitor-only mode)
+                elif settings.PUBLISH_CHARGE_CONTROL_LIMITS:
                     step = "Read charge parameters"
                     # A battery that is on the bus but not yet serving data answers None
                     # here. Appending that None makes Functions._min() return None for the
@@ -1105,6 +1195,9 @@ class DbusAggBatService(object):
             logging.error("Occured during step %s, Battery %s." % (step, i))
             logging.error("Read trial nr. %d" % self._readTrials)
             self._readTrials += 1
+            if not settings.PUBLISH_CHARGE_CONTROL_LIMITS:
+                # do not keep the last values on D-Bus as valid while the read trials run
+                self._invalidate_bank_values("step %s, battery %s" % (step, i))
             if self._readTrials > settings.READ_TRIALS:
                 logging.error("DBus read failed. Exiting...")
                 tt.sleep(settings.TIME_BEFORE_RESTART)
@@ -1138,8 +1231,11 @@ class DbusAggBatService(object):
         LowTemperature_alarm = self._fn._max(LowTemperature_alarm_list)
         BmsCable_alarm = self._fn._max(BmsCable_alarm_list)
 
-        if not settings.OWN_CHARGE_PARAMETERS:
-            
+        # monitor-only: no charge control limits
+        MaxChargeVoltage = MaxChargeCurrent = MaxDischargeCurrent = None
+
+        if not settings.OWN_CHARGE_PARAMETERS and settings.PUBLISH_CHARGE_CONTROL_LIMITS:
+
             if settings.KEEP_MAX_CVL and not any("Cell OVP" in item for item in ChargeMode_list):
                 MaxChargeVoltage = self._fn._max(MaxChargeVoltage_list)
             else:
@@ -1201,6 +1297,7 @@ class DbusAggBatService(object):
                 success = False
 
             Current_SHUNTS = 0
+            shunt_failed = False
             try:
                 # go over all SmartShunts
                 for i in range(len(self._smartShunt_list)):
@@ -1225,11 +1322,17 @@ class DbusAggBatService(object):
                 line = exception_traceback.tb_lineno
                 logging.debug(f"Exception occurred: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
 
-                logging.error("Error during SmartShunt polling: %s" % (err))
-                if settings.IGNORE_SMARTSHUNT_ABSENCE:
+                if self._monitor_only_shunt_current():
+                    # the authoritative bank current is missing: publish it as invalid below, do not fall back to the BMS
+                    shunt_failed = True
+                    if self._bank_current_valid:
+                        logging.error("Error during SmartShunt polling: %s. Bank current and power published as invalid." % (err))
+                elif settings.IGNORE_SMARTSHUNT_ABSENCE:
+                    logging.error("Error during SmartShunt polling: %s" % (err))
                     success = False
                     pass
                 else:
+                    logging.error("Error during SmartShunt polling: %s" % (err))
                     self._readTrials += 1
                     if self._readTrials > settings.READ_TRIALS:
                         tt.sleep(settings.TIME_BEFORE_RESTART)
@@ -1238,7 +1341,20 @@ class DbusAggBatService(object):
                         # next call allowed
                         return True
 
-            if success:
+            if self._monitor_only_shunt_current():
+                # monitor-only: the battery-mode SmartShunt is the only source of the bank current,
+                # independent of the Multi/MPPT readings
+                if shunt_failed or self._num_battery_shunts == 0:
+                    Current = None
+                    Power = None
+                    self._bank_current_valid = False
+                else:
+                    Current = Current_SHUNTS
+                    Power = Voltage * Current
+                    if not self._bank_current_valid:
+                        logging.info("SmartShunt current available again")
+                    self._bank_current_valid = True
+            elif success:
                 # When a battery-mode SmartShunt is configured to be the
                 # authoritative bank-current source (`SMARTSHUNT_AS_BATTERY_CURRENT`
                 # = True), use Current_SHUNTS directly and ignore the Quattro+MPPT
@@ -1414,7 +1530,10 @@ class DbusAggBatService(object):
 
         deltaTime = tt.time() - self._timeOld
         self._timeOld = tt.time()
-        if Current > 0:
+        if Current is None:
+            # monitor-only: bank current unknown, do not count charge
+            pass
+        elif Current > 0:
             # charging (with efficiency)
             self._ownCharge += Current * (deltaTime / 3600) * settings.BATTERY_EFFICIENCY
         else:
@@ -1433,7 +1552,7 @@ class DbusAggBatService(object):
             Capacity = self._ownCharge
             Soc = 100 * self._ownCharge / InstalledCapacity
             ConsumedAmphours = -InstalledCapacity + self._ownCharge  # zero if fully charged, otherwise negative
-            if (self._dbusMon.dbusmon.get_value("com.victronenergy.system", "/SystemState/LowSoc") == 0) and (Current < 0):
+            if (self._dbusMon.dbusmon.get_value("com.victronenergy.system", "/SystemState/LowSoc") == 0) and (Current is not None) and (Current < 0):
                 TimeToGo = -3600 * self._ownCharge / Current
             else:
                 TimeToGo = None
@@ -1519,10 +1638,11 @@ class DbusAggBatService(object):
             bus["/Alarms/LowTemperature"] = LowTemperature_alarm
             bus["/Alarms/BmsCable"] = BmsCable_alarm
 
-            # send charge/discharge control
-            bus["/Info/MaxChargeCurrent"] = MaxChargeCurrent
-            bus["/Info/MaxDischargeCurrent"] = MaxDischargeCurrent
-            bus["/Info/MaxChargeVoltage"] = MaxChargeVoltage
+            # send charge/discharge control (not in monitor-only mode)
+            if settings.PUBLISH_CHARGE_CONTROL_LIMITS:
+                bus["/Info/MaxChargeCurrent"] = MaxChargeCurrent
+                bus["/Info/MaxDischargeCurrent"] = MaxDischargeCurrent
+                bus["/Info/MaxChargeVoltage"] = MaxChargeVoltage
 
             """
             # Not working, Serial Battery disapears regardles BLOCK_ON_DISCONNECT is True or False
@@ -1543,6 +1663,10 @@ class DbusAggBatService(object):
             bus["/Io/AllowToDischarge"] = AllowToDischarge
             bus["/Io/AllowToBalance"] = AllowToBalance
 
+        if not self._bank_data_valid:
+            logging.info("Monitor-only: complete battery data again, aggregated bank values published")
+            self._bank_data_valid = True
+
         # ##########################################################
         # ################ Periodic logging ########################
         # ##########################################################
@@ -1550,8 +1674,14 @@ class DbusAggBatService(object):
         if settings.LOG_PERIOD > 0 and int(tt.time()) - self._logLastPrintTimeStamp >= settings.LOG_PERIOD:
             self._logLastPrintTimeStamp = int(tt.time())
             logging.info(f"Repetitive logging (every {settings.LOG_PERIOD}s)")
-            logging.info("|- CVL: %.1fV, CCL: %.0fA, DCL: %.0fA" % (MaxChargeVoltage, MaxChargeCurrent, MaxDischargeCurrent))
-            logging.info("|- Bat. voltage: %.1fV, Bat. current: %.0fA, SoC: %.1f%%, Balancing state: %d" % (Voltage, Current, Soc, self._balancing))
+            if settings.PUBLISH_CHARGE_CONTROL_LIMITS:
+                logging.info("|- CVL: %.1fV, CCL: %.0fA, DCL: %.0fA" % (MaxChargeVoltage, MaxChargeCurrent, MaxDischargeCurrent))
+            else:
+                logging.info("|- Monitor-only: no charge control limits published")
+            if Current is None:
+                logging.info("|- Bat. voltage: %.1fV, Bat. current: invalid, SoC: %.1f%%, Balancing state: %d" % (Voltage, Soc, self._balancing))
+            else:
+                logging.info("|- Bat. voltage: %.1fV, Bat. current: %.0fA, SoC: %.1f%%, Balancing state: %d" % (Voltage, Current, Soc, self._balancing))
             logging.info(
                 "|- Min. cell voltage: %s: %.3fV, Max. cell voltage: %s: %.3fV, difference: %.3fV"
                 % (
