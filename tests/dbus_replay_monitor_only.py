@@ -60,10 +60,20 @@ MONITORED_PATHS = [
     "/System/MaxCellVoltage",
     "/Capabilities/ChargeVoltageControl",
     "/Alarms/BmsCable",
+    "/Voltages/Sum",
+] + ["/Voltages/B%d_Cell%d" % (battery_number, cell_number) for battery_number in (1, 2) for cell_number in range(1, 5)] + [
+    # format 2 cell paths of the synthetic batteries: the replay writes them through this monitor
+    "/Cell/%d/Volts" % cell_number for cell_number in range(1, 5)
 ]
 
+# Optional third argument: cell voltage format of the two synthetic batteries (dbus-serialbattery
+# BATTERY_CELL_DATA_FORMAT). "1" (default, unchanged replay): /Voltages/..., "2": /Cell/... as the Humsienk
+# batteries publish it, "mixed": B1 in format 1 and B2 in format 2.
+CELL_FORMAT_MODES = {"1": (1, 1), "2": (2, 2), "mixed": (1, 2)}
+REPLAY_CELL_VOLTAGES = {"B1": (3.311, 3.312, 3.313, 3.310), "B2": (3.309, 3.326, 3.318, 3.306)}
 
-def battery_paths(name, instance, voltage, current, soc, with_limits):
+
+def battery_paths(name, instance, voltage, current, soc, with_limits, cell_format=1):
     values = {
         "/Mgmt/ProcessName": "synthetic",
         "/Mgmt/ProcessVersion": "1",
@@ -96,15 +106,21 @@ def battery_paths(name, instance, voltage, current, soc, with_limits):
         "/System/NrOfModulesOffline": 0,
         "/System/NrOfModulesBlockingCharge": 0,
         "/System/NrOfModulesBlockingDischarge": 0,
-        "/Voltages/Sum": voltage,
-        "/Voltages/Diff": 0.03,
         "/Io/AllowToCharge": 1,
         "/Io/AllowToDischarge": 1,
         "/Io/AllowToBalance": 1,
         "/Info/ChargeMode": "Bulk",
     }
-    for cell in range(1, 5):
-        values["/Voltages/Cell%d" % cell] = 3.32
+    if cell_format == 1:
+        values["/Voltages/Sum"] = voltage
+        values["/Voltages/Diff"] = 0.03
+        for cell_number, cell_voltage in enumerate(REPLAY_CELL_VOLTAGES[name], start=1):
+            values["/Voltages/Cell%d" % cell_number] = cell_voltage
+    else:
+        values["/Cell/Sum"] = voltage
+        values["/Cell/Diff"] = 0.02
+        for cell_number, cell_voltage in enumerate(REPLAY_CELL_VOLTAGES[name], start=1):
+            values["/Cell/%d/Volts" % cell_number] = cell_voltage
     for alarm in (
         "LowVoltage",
         "HighVoltage",
@@ -127,7 +143,7 @@ def battery_paths(name, instance, voltage, current, soc, with_limits):
     return values
 
 
-def run_fixtures(publish):
+def run_fixtures(publish, cell_mode="1"):
     sys.path.insert(0, os.path.join(REPO_DIR, "ext", "velib_python"))
     import dbus
     from dbus.mainloop.glib import DBusGMainLoop
@@ -135,10 +151,11 @@ def run_fixtures(publish):
     from vedbus import VeDbusService
 
     DBusGMainLoop(set_as_default=True)
+    first_cell_format, second_cell_format = CELL_FORMAT_MODES[cell_mode]
     services = {
         SETTINGS: {"/Settings/CGwacs/OvervoltageFeedIn": 0},
-        BAT1: battery_paths("B1", 1, 13.30, 4.0, 80, publish),
-        BAT2: battery_paths("B2", 2, 13.20, 5.0, 60, publish),
+        BAT1: battery_paths("B1", 1, 13.30, 4.0, 80, publish, first_cell_format),
+        BAT2: battery_paths("B2", 2, 13.20, 5.0, 60, publish, second_cell_format),
         SHUNT: {
             "/Mgmt/ProcessName": "synthetic",
             "/Mgmt/ProcessVersion": "1",
@@ -286,17 +303,22 @@ class Replay:
         return {p: self.get(AGGREGATE, p) for p in ("/Dc/0/Voltage", "/Dc/0/Current", "/Dc/0/Power", "/Soc", "/InstalledCapacity", "/Alarms/BmsCable")}
 
 
-def run_replay(systemcalc_dir, publish):
+def run_replay(systemcalc_dir, publish, cell_mode="1"):
     replay = Replay(systemcalc_dir)
-    result = replay_steps(replay, publish)
+    result = replay_steps(replay, publish, cell_mode)
     result["checks"] = replay.checks
     return result
 
 
-def replay_steps(replay, publish):
+def aggregated_cells(replay):
+    return {"B%d" % battery_number: [replay.get(AGGREGATE, "/Voltages/B%d_Cell%d" % (battery_number, cell_number))
+                                     for cell_number in range(1, 5)] for battery_number in (1, 2)}
+
+
+def replay_steps(replay, publish, cell_mode="1"):
     started = replay.wait_for(lambda: replay.get(AGGREGATE, "/Dc/0/Voltage") is not None, timeout=30)
     replay.check("aggregate_publishes", started)
-    result = {"mode": "publish" if publish else "monitor-only", "steady": replay.snapshot()}
+    result = {"mode": "publish" if publish else "monitor-only", "cell_format": cell_mode, "steady": replay.snapshot()}
     if not started:
         return result
     replay.pump(2)
@@ -306,6 +328,9 @@ def replay_steps(replay, publish):
     replay.check("current_from_smartshunt", steady["/Dc/0/Current"] == SHUNT_CURRENT)
     replay.check("power_is_voltage_times_current", abs(steady["/Dc/0/Power"] - steady["/Dc/0/Voltage"] * SHUNT_CURRENT) < 1e-6)
     replay.check("weighted_soc", abs(steady["/Soc"] - 70.0) < 1e-6)
+    result["cells"] = cells = aggregated_cells(replay)
+    replay.check("cell_voltages_per_battery", cells == {name: list(voltages) for name, voltages in REPLAY_CELL_VOLTAGES.items()})
+    replay.check("voltage_sum_average", abs((replay.get(AGGREGATE, "/Voltages/Sum") or 0) - (13.30 + 13.20) / 2) < 1e-6)
 
     if publish:
         replay.check("aggregate_is_bms", view["aggregate_is_bms"])
@@ -325,6 +350,15 @@ def replay_steps(replay, publish):
     replay.monitor.set_value(SHUNT, "/Dc/0/Current", SHUNT_CURRENT)
     replay.check("smartshunt_recovered", replay.wait_for(lambda: replay.get(AGGREGATE, "/Dc/0/Current") == SHUNT_CURRENT))
 
+    # one cell of a format 2 battery temporarily invalid: that aggregated cell invalid, no stale value, bank valid
+    if CELL_FORMAT_MODES[cell_mode][1] == 2:
+        replay.monitor.set_value(BAT2, "/Cell/2/Volts", None)
+        cell_lost = replay.wait_for(lambda: replay.get(AGGREGATE, "/Voltages/B2_Cell2") is None)
+        replay.check("format2_cell_unavailable_invalid", cell_lost and replay.get(AGGREGATE, "/Soc") is not None
+                     and replay.get(AGGREGATE, "/Voltages/B2_Cell1") == REPLAY_CELL_VOLTAGES["B2"][0])
+        replay.monitor.set_value(BAT2, "/Cell/2/Volts", 3.327)
+        replay.check("format2_cell_recovered", replay.wait_for(lambda: replay.get(AGGREGATE, "/Voltages/B2_Cell2") == 3.327))
+
     # one battery lost: all aggregated bank values invalid, BMS cable alarm
     replay.monitor.set_value(BAT2, "/Dc/0/Voltage", None)
     lost = replay.wait_for(lambda: replay.get(AGGREGATE, "/Soc") is None)
@@ -340,7 +374,7 @@ def replay_steps(replay, publish):
 
 def main():
     if sys.argv[1] == "--fixtures":
-        run_fixtures(sys.argv[2] == "publish")
+        run_fixtures(sys.argv[2] == "publish", sys.argv[3] if len(sys.argv) > 3 else "1")
         return 0
     if sys.argv[1] == "--aggregator":
         run_aggregator(sys.argv[2])
@@ -349,17 +383,21 @@ def main():
         print("needs a private session bus: run with dbus-run-session", file=sys.stderr)
         return 2
     systemcalc_dir, mode = os.path.abspath(sys.argv[1]), sys.argv[2]
+    cell_mode = sys.argv[3] if len(sys.argv) > 3 else "1"
+    if cell_mode not in CELL_FORMAT_MODES:
+        print("cell format must be one of %s" % sorted(CELL_FORMAT_MODES), file=sys.stderr)
+        return 2
     publish = mode == "publish"
     work_dir = prepare_aggregator(publish)
     log = open(os.path.join(work_dir, "aggregator.log"), "w")
-    fixtures = subprocess.Popen([sys.executable, "-B", __file__, "--fixtures", mode], stdout=subprocess.PIPE, text=True)
+    fixtures = subprocess.Popen([sys.executable, "-B", __file__, "--fixtures", mode, cell_mode], stdout=subprocess.PIPE, text=True)
     aggregator = None
     try:
         if "READY" not in fixtures.stdout.readline():
             print("fixtures did not start", file=sys.stderr)
             return 1
         aggregator = subprocess.Popen([sys.executable, "-B", __file__, "--aggregator", work_dir], stdout=log, stderr=subprocess.STDOUT)
-        result = run_replay(systemcalc_dir, publish)
+        result = run_replay(systemcalc_dir, publish, cell_mode)
         result["checks_failed"] = sorted(name for name, ok in result.get("checks", {}).items() if not ok)
         print(json.dumps(result, sort_keys=True))
         return 1 if result["checks_failed"] else 0

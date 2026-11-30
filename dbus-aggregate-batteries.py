@@ -48,6 +48,12 @@ VERSION = "4.3.20260923-beta"
 # also treats a path that exists with an invalid value as seen.
 CHARGE_CONTROL_LIMIT_PATHS = ("/Info/MaxChargeCurrent", "/Info/MaxDischargeCurrent", "/Info/MaxChargeVoltage")
 
+# Cell voltage formats published by dbus-serialbattery (BATTERY_CELL_DATA_FORMAT). Detected per battery service
+# from the voltage sum path that exists on its D-Bus service; all cell values of that service are then read from the
+# same format, never mixed. Cell numbers start at 1 in both formats.
+CELL_DATA_FORMAT_VOLTAGES = {"name": "1 (/Voltages)", "sum_path": "/Voltages/Sum", "cell_path": "/Voltages/Cell%d"}
+CELL_DATA_FORMAT_CELL = {"name": "2 (/Cell)", "sum_path": "/Cell/Sum", "cell_path": "/Cell/%d/Volts"}
+
 # Aggregated bank values published as invalid in monitor-only mode when the data of the bank is incomplete
 MONITOR_ONLY_BANK_VALUE_PATHS = (
     "/Dc/0/Voltage",
@@ -867,6 +873,36 @@ class DbusAggBatService(object):
             logging.warning(f"Exception occurred: {repr(exception_object)} of type {exception_type} in {file} line #{line}")
             return False
 
+    def _battery_cell_data_format(self, battery_service: str):
+        """
+        Cell voltage format of one battery service, from the voltage sum path that exists on its D-Bus service.
+
+        A path counts as existing when the D-Bus monitor has seen it, also while its value is invalid, so a value
+        that is temporarily unavailable is not mistaken for a missing path. Format 1 (/Voltages) is preferred
+        when a service publishes both formats, which keeps the existing behaviour for format 1 unchanged.
+
+        :param battery_service: D-Bus service name of the battery
+        :return: CELL_DATA_FORMAT_VOLTAGES, CELL_DATA_FORMAT_CELL or None if neither voltage sum path exists
+        """
+        bus_monitor = self._dbusMon.dbusmon
+        if bus_monitor.seen(battery_service, CELL_DATA_FORMAT_VOLTAGES["sum_path"]):
+            return CELL_DATA_FORMAT_VOLTAGES
+        if bus_monitor.seen(battery_service, CELL_DATA_FORMAT_CELL["sum_path"]):
+            return CELL_DATA_FORMAT_CELL
+        return None
+
+    def _battery_cell_voltage(self, battery_service: str, battery_cell_format, cell_number: int):
+        """
+        Voltage of one cell, read only from the cell format detected for that battery service.
+
+        :param battery_service: D-Bus service name of the battery
+        :param battery_cell_format: Result of _battery_cell_data_format() for this service and read cycle
+        :param cell_number: Cell number, starting at 1
+        :return: The cell voltage, or None if the path is missing or its value is currently invalid
+        """
+        cell_path_template = (battery_cell_format or CELL_DATA_FORMAT_VOLTAGES)["cell_path"]
+        return self._dbusMon.dbusmon.get_value(battery_service, cell_path_template % cell_number)
+
     def _monitor_only_shunt_current(self) -> bool:
         """
         True if monitor-only mode uses a battery-mode SmartShunt as the authoritative bank current.
@@ -980,7 +1016,9 @@ class DbusAggBatService(object):
                     power_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Dc/0/Power")
 
                     if voltage_get is None:
-                        voltage_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Voltages/Sum")
+                        can_battery_cell_format = self._battery_cell_data_format(self._batteries_dict[i])
+                        if can_battery_cell_format is not None:
+                            voltage_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], can_battery_cell_format["sum_path"])
 
                     if power_get is None and voltage_get is not None and current_get is not None:
                         power_get = voltage_get * current_get
@@ -1071,7 +1109,12 @@ class DbusAggBatService(object):
                 ] = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/System/MinCellVoltage")
 
                 # here an exception is raised and new read trial initiated if None is on Dbus
-                volt_sum_get = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Voltages/Sum")
+                battery_cell_format = self._battery_cell_data_format(self._batteries_dict[i])
+                volt_sum_get = (
+                    self._dbusMon.dbusmon.get_value(self._batteries_dict[i], battery_cell_format["sum_path"])
+                    if battery_cell_format is not None
+                    else None
+                )
 
                 if volt_sum_get is not None:
                     VoltagesSum_dict[i] = volt_sum_get
@@ -1083,10 +1126,15 @@ class DbusAggBatService(object):
                         VoltagesSum_dict[i] = ((max_cell_voltage + min_cell_voltage) / 2) * settings.NR_OF_CELLS_PER_BATTERY
                     else:
                         VoltagesSum_dict[i] = 0
+                elif battery_cell_format is None:
+                    raise TypeError(
+                        f"Battery {i} publishes neither /Voltages/Sum nor /Cell/Sum. Please check, if the setting "
+                        + "'BATTERY_CELL_DATA_FORMAT' in dbus-serialbattery config is 1 or 2"
+                    )
                 else:
                     raise TypeError(
-                        f"Battery {i} returns None value of /Voltages/Sum. Please check, if the setting "
-                        + "'BATTERY_CELL_DATA_FORMAT=1' in dbus-serialbattery config"
+                        f"Battery {i} returns None value of {battery_cell_format['sum_path']} "
+                        + f"(cell data format {battery_cell_format['name']}): value temporarily unavailable"
                     )
 
                 # Battery state
@@ -1099,7 +1147,7 @@ class DbusAggBatService(object):
 
                 step = "Read cell voltages"
                 for j in range(settings.NR_OF_CELLS_PER_BATTERY):
-                    cellVoltages_dict["%s_Cell%d" % (i, j + 1)] = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Voltages/Cell%d" % (j + 1))
+                    cellVoltages_dict["%s_Cell%d" % (i, j + 1)] = self._battery_cell_voltage(self._batteries_dict[i], battery_cell_format, j + 1)
 
                 # Alarms
                 step = "Read alarms"
@@ -1123,7 +1171,7 @@ class DbusAggBatService(object):
                     step = "Calculate CVL reduction"
                     cellOvervoltage = 0
                     for j in range(settings.NR_OF_CELLS_PER_BATTERY):
-                        cellVoltage = self._dbusMon.dbusmon.get_value(self._batteries_dict[i], "/Voltages/Cell%d" % (j + 1))
+                        cellVoltage = self._battery_cell_voltage(self._batteries_dict[i], battery_cell_format, j + 1)
                         if cellVoltage > settings.MAX_CELL_VOLTAGE:
                             cellOvervoltage += cellVoltage - settings.MAX_CELL_VOLTAGE
                     chargeVoltageReduced_list.append(VoltagesSum_dict[i] - cellOvervoltage)

@@ -141,6 +141,11 @@ class DbusMon:
             },
         }
 
+        # cell voltage format 2 of dbus-serialbattery (BATTERY_CELL_DATA_FORMAT = 2): /Cell/<n>/Volts, /Cell/Sum, /Cell/Diff
+        battery_monitored_paths = self.monitorlist["com.victronenergy.battery"]
+        battery_monitored_paths.update({"/Cell/%d/Volts" % cell_number: dummy for cell_number in range(1, 33)})
+        battery_monitored_paths.update({"/Cell/Sum": dummy, "/Cell/Diff": dummy})
+
         self.dbusmon = DbusMonitor(self.monitorlist, ignoreServices=["com.victronenergy.battery.aggregate"])
 
     def print_values(self, service, mon_list):

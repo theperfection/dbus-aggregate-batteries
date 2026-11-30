@@ -40,7 +40,12 @@ class FakeMonitor:
         self.values = {}
 
     def get_value(self, service, path, default_value=None):
-        return self.values.get((service, path), default_value)
+        value = self.values.get((service, path))
+        return default_value if value is None else value
+
+    def seen(self, service, path):
+        # as velib: True if the path exists on the service, also while its value is invalid (None)
+        return (service, path) in self.values
 
     def set_value(self, service, path, value):
         self.values[(service, path)] = value
