@@ -24,6 +24,7 @@ import dbus
 import re
 import settings
 from functions import Functions
+from energyhistory import ENERGY_PATHS, SmartShuntEnergyHistory
 
 # for UTC time stamps for logging
 from datetime import datetime as dt
@@ -175,6 +176,7 @@ class DbusAggBatService(object):
         self._bank_current_valid = True
         # D-Bus paths of the per-battery cell voltages (SEND_CELL_VOLTAGES = 1)
         self._cell_voltage_paths = []
+        self._energy_history = SmartShuntEnergyHistory()
 
         self.SETTINGS_PATH_SHORT = "Devices/aggregatebatteries/CustomName"  # without /Settings/ prefix for AddSetting
         self.SETTINGS_PATH = "/Settings/" + self.SETTINGS_PATH_SHORT  # with /Settings/ prefix for VeDbusItemImport
@@ -272,6 +274,11 @@ class DbusAggBatService(object):
             gettextcallback=lambda a, x: "{:.0f}Ah".format(x),
         )
         self._dbusservice.add_path("/ConsumedAmphours", None, gettextcallback=lambda a, x: "{:.0f}Ah".format(x))
+
+        # Monitoring only: expose paths before registration, never seed totals with zero.
+        if settings.CURRENT_FROM_VICTRON and settings.SMARTSHUNT_AS_BATTERY_CURRENT:
+            for energy_path in ENERGY_PATHS:
+                self._dbusservice.add_path(energy_path, None)
 
         # Create temperature paths
         self._dbusservice.add_path("/Dc/0/Temperature", None, writeable=True)
@@ -931,6 +938,13 @@ class DbusAggBatService(object):
     # #################################################################################
 
     def _update(self):
+
+        # Independent of BMS availability: the selected shunt measures the whole bank.
+        if settings.CURRENT_FROM_VICTRON and settings.SMARTSHUNT_AS_BATTERY_CURRENT:
+            energy_values = self._energy_history.read(self._dbusMon.dbusmon, self._smartShunt_list, self._num_battery_shunts)
+            with self._dbusservice as energy_bus:
+                for energy_path, energy_value in energy_values.items():
+                    energy_bus[energy_path] = energy_value
 
         # DC
         Voltage = 0

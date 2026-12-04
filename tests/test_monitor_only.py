@@ -165,6 +165,7 @@ class AggregateTestCase(unittest.TestCase):
         svc._bank_data_valid = True
         svc._bank_current_valid = True
         svc._cell_voltage_paths = ["/Voltages/B%d_Cell%d" % (b, c) for b in (1, 2) for c in range(1, 5)]
+        svc._energy_history = self.driver.SmartShuntEnergyHistory()
         self.svc = svc
         self.bus = svc._dbusservice
 

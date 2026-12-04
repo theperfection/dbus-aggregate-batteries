@@ -203,7 +203,7 @@ def run_aggregator(work_dir):
 
 def prepare_aggregator(publish):
     work_dir = tempfile.mkdtemp(prefix="aggregate-replay-")
-    for name in ("dbus-aggregate-batteries.py", "settings.py", "functions.py", "dbusmon.py", "config.default.ini"):
+    for name in ("dbus-aggregate-batteries.py", "energyhistory.py", "settings.py", "functions.py", "dbusmon.py", "config.default.ini"):
         shutil.copy(os.path.join(REPO_DIR, name), work_dir)
     shutil.copytree(os.path.join(REPO_DIR, "ext"), os.path.join(work_dir, "ext"))
     config = {

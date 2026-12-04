@@ -32,6 +32,8 @@ class DbusMon:
                 "/Dc/0/Power": dummy,
                 "/InstalledCapacity": dummy,
                 "/ConsumedAmphours": dummy,
+                "/History/ChargedEnergy": dummy,
+                "/History/DischargedEnergy": dummy,
                 "/Capacity": dummy,
                 "/Soc": dummy,
                 "/Dc/0/Temperature": dummy,
